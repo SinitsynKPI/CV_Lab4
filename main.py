@@ -1,30 +1,5 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-Лабораторна робота №4, група вимог 2: Object Tracking (без глибинного навчання)
-
-Етапи:
-  2.1  Отримання відео: камера (--source 0), відеофайл (--source video.mp4)
-       або синтетичне відео з еталонною розміткою (--source synthetic).
-  2.2  Цифрова обробка кадрів: CLAHE (корекція гістограми яскравості по каналу L),
-       Гаусова фільтрація (придушення шуму).
-  2.3  Порівняння методів трекінгу:
-         csrt, kcf, mosse, medianflow, tld, mil  - трекери OpenCV (кореляційні / feature-based)
-         camshift, meanshift                       - зворотна проекція гістограми відтінку (HSV)
-         lk                                        - оптичний потік Лукаса-Канаде (Shi-Tomasi + fwd-bwd перевірка)
-         mog2kalman                                - віднімання фону MOG2 + фільтр Калмана
-  2.4  Аналіз і документування: CSV з траєкторіями, зведена таблиця метрик (CSV + Markdown),
-       графіки (PNG), відео з анотаціями для кожного методу.
-
-Залежності:
-    pip install opencv-contrib-python numpy pandas matplotlib
-
-Приклади запуску:
-    python object_tracking_lab4.py                                  # синтетичне відео, усі методи
-    python object_tracking_lab4.py --source 0 --max-frames 300      # вебкамера, ROI вибирається мишею
-    python object_tracking_lab4.py --source car.mp4 --warmup 30     # відеофайл
-    python object_tracking_lab4.py --source car.mp4 --roi 320,180,80,50 --gt gt.csv
-"""
 
 import argparse
 import os
@@ -39,14 +14,7 @@ import numpy as np
 import pandas as pd
 
 
-# ----------------------------------------------------------------------------
-# 1. Отримання даних
-# ----------------------------------------------------------------------------
 def synthetic_video(n=300, w=640, h=480, warm=20, seed=1):
-    """Синтетичне відео з відомою траєкторією об'єкта (еталон / ground truth).
-    Перші `warm` кадрів - лише фон (для прогріву моделі фону MOG2).
-    Об'єкт: оранжевий прямокутник, що рухається по синусоїді зі зміною масштабу;
-    відволікаючий об'єкт: зелене коло; присутній шум датчика."""
     rng = np.random.default_rng(seed)
     small = rng.integers(40, 200, (h // 24, w // 24, 3), dtype=np.uint8)
     bg = cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC)
@@ -79,7 +47,6 @@ def synthetic_video(n=300, w=640, h=480, warm=20, seed=1):
 
 
 def grab_frames(args):
-    """Повертає: кадри, fps, еталонна розмітка (або None), кількість кадрів прогріву."""
     if args.source == "synthetic":
         return synthetic_video(n=args.max_frames)
 
@@ -110,28 +77,22 @@ def grab_frames(args):
     return frames, fps, gt, 0
 
 
-# ----------------------------------------------------------------------------
-# 2. Цифрова обробка кадрів
-# ----------------------------------------------------------------------------
 def make_preprocessor(use_clahe=True, blur=5):
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
     def process(frame):
         out = frame
-        if use_clahe:  # вирівнювання гістограми яскравості лише по L-каналу
+        if use_clahe:
             lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
             lab[:, :, 0] = clahe.apply(lab[:, :, 0])
             out = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
-        if blur and blur > 1:  # Гаусова фільтрація (зменшення шуму)
+        if blur and blur > 1:
             out = cv2.GaussianBlur(out, (blur | 1, blur | 1), 0)
         return out
 
     return process
 
 
-# ----------------------------------------------------------------------------
-# 3. Методи Object Tracking
-# ----------------------------------------------------------------------------
 class BaseTracker:
     name = "base"
 
@@ -139,12 +100,10 @@ class BaseTracker:
         raise NotImplementedError
 
     def update(self, frame):
-        """Повертає (ok, (x, y, w, h))."""
         raise NotImplementedError
 
 
 class CVTracker(BaseTracker):
-    """Обгортка над вбудованими трекерами OpenCV (CSRT, KCF, MOSSE, ...)."""
     FACTORY = {
         "csrt": "TrackerCSRT_create", "kcf": "TrackerKCF_create",
         "mosse": "TrackerMOSSE_create", "medianflow": "TrackerMedianFlow_create",
@@ -176,8 +135,6 @@ class CVTracker(BaseTracker):
 
 
 class HueTracker(BaseTracker):
-    """CamShift / MeanShift по зворотній проекції гістограми відтінку (H у HSV)."""
-
     def __init__(self, use_cam=True):
         self.use_cam = use_cam
         self.name = "camshift" if use_cam else "meanshift"
@@ -216,9 +173,6 @@ class HueTracker(BaseTracker):
 
 
 class LKTracker(BaseTracker):
-    """Оптичний потік Лукаса-Канаде: кутові точки Shi-Tomasi всередині рамки,
-    зсув = медіана векторів руху, масштаб - за зміною розкиду точок.
-    Відбраковування точок перевіркою forward-backward."""
     name = "lk"
 
     def _detect(self, gray, box):
@@ -238,7 +192,7 @@ class LKTracker(BaseTracker):
     def update(self, frame):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         if self.pts is None or len(self.pts) < 4:
-            self.pts = self._detect(gray, self.box)  # спроба відновлення
+            self.pts = self._detect(gray, self.box)
             self.prev = gray
             return False, self._out()
 
@@ -271,7 +225,7 @@ class LKTracker(BaseTracker):
         inside = ((new[:, 0] >= self.box[0] - m) & (new[:, 0] <= self.box[0] + w + m) &
                   (new[:, 1] >= self.box[1] - m) & (new[:, 1] <= self.box[1] + h + m))
         pts = new[inside].reshape(-1, 1, 2).astype(np.float32)
-        if len(pts) < 25:  # поповнення набору точок
+        if len(pts) < 25:
             extra = self._detect(gray, self.box)
             if extra is not None:
                 pts = np.concatenate([pts, extra.astype(np.float32)]) if len(pts) else extra
@@ -280,8 +234,6 @@ class LKTracker(BaseTracker):
 
 
 class MOG2KalmanTracker(BaseTracker):
-    """Віднімання фону MOG2 (нерухома камера) + пошук контурів + фільтр Калмана
-    (модель постійної швидкості). Контур обирається в стробі навколо прогнозу."""
     name = "mog2kalman"
 
     def init(self, frame, bbox, warmup=None):
@@ -310,7 +262,7 @@ class MOG2KalmanTracker(BaseTracker):
 
     def update(self, frame):
         fg = self.bg.apply(frame)
-        _, fg = cv2.threshold(fg, 200, 255, cv2.THRESH_BINARY)  # прибрати тіні (127)
+        _, fg = cv2.threshold(fg, 200, 255, cv2.THRESH_BINARY)
         fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self.kernel)
         fg = cv2.dilate(fg, self.kernel, iterations=2)
         cnts, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -329,7 +281,7 @@ class MOG2KalmanTracker(BaseTracker):
             if d < gate and area > best_area:
                 best, best_area = (x, y, w, h), area
 
-        if best is None:  # немає вимірювання: рух за прогнозом (coasting)
+        if best is None:
             return False, self._box(px, py)
         x, y, w, h = best
         est = self.kf.correct(np.array([[x + w / 2], [y + h / 2]], np.float32))
@@ -353,9 +305,6 @@ def build_tracker(name):
     raise ValueError(f"Невідомий метод: {name}")
 
 
-# ----------------------------------------------------------------------------
-# 4. Допоміжні функції та метрики
-# ----------------------------------------------------------------------------
 def iou(a, b):
     ax2, ay2, bx2, by2 = a[0] + a[2], a[1] + a[3], b[0] + b[2], b[1] + b[3]
     iw = max(0.0, min(ax2, bx2) - max(a[0], b[0]))
@@ -370,7 +319,6 @@ def center(b):
 
 
 def run_tracker(tracker, proc_seq, init_box, warmup):
-    """Прогін одного трекера по послідовності; вимірюється час update()."""
     tracker.init(proc_seq[0], init_box, warmup)
     boxes, oks, times = [tuple(float(v) for v in init_box)], [True], [0.0]
     for f in proc_seq[1:]:
@@ -383,8 +331,6 @@ def run_tracker(tracker, proc_seq, init_box, warmup):
 
 
 def consensus_reference(results):
-    """Опорна траєкторія за відсутності еталона: медіана рамок усіх методів
-    (з тих, що в цьому кадрі повідомили про успішне відстеження)."""
     n = len(next(iter(results.values()))["boxes"])
     ref = []
     for i in range(n):
@@ -417,9 +363,6 @@ def evaluate(res, ref):
     }, ious
 
 
-# ----------------------------------------------------------------------------
-# 5. Візуалізація та документування
-# ----------------------------------------------------------------------------
 PALETTE = plt.get_cmap("tab10")
 
 
@@ -534,9 +477,6 @@ def save_markdown(out, summary, ref_name, n_frames, args):
         fh.write("\n".join(lines) + "\n")
 
 
-# ----------------------------------------------------------------------------
-# 6. main
-# ----------------------------------------------------------------------------
 def parse_args():
     p = argparse.ArgumentParser(description="ЛР4, група 2: Object Tracking без DL")
     p.add_argument("--source", default="synthetic",
@@ -560,18 +500,15 @@ def main():
     args = parse_args()
     os.makedirs(args.out, exist_ok=True)
 
-    # 2.1 отримання відео
     raw_all, fps, gt, warm_default = grab_frames(args)
     W = args.warmup if args.warmup is not None else warm_default
     print(f"[i] кадрів: {len(raw_all)}, fps: {fps:.1f}, прогрів: {W}")
 
-    # 2.2 цифрова обробка
     pre = make_preprocessor(not args.no_clahe, args.blur)
     proc_all = [pre(f) for f in raw_all]
     raw_seq, proc_seq, warm = raw_all[W:], proc_all[W:], proc_all[:W]
     save_preproc_example(args.out, raw_seq[0], proc_seq[0])
 
-    # початкова рамка
     if args.roi:
         init_box = tuple(int(v) for v in args.roi.split(","))
     elif gt:
@@ -583,7 +520,6 @@ def main():
         raise SystemExit("Не задано коректну початкову рамку.")
     print(f"[i] початкова рамка: {init_box}")
 
-    # 2.3 запуск методів
     results = {}
     for name in [m.strip() for m in args.methods.split(",") if m.strip()]:
         try:
@@ -591,19 +527,17 @@ def main():
             print(f"[>] {name} ...", end=" ", flush=True)
             results[name] = run_tracker(tr, proc_seq, init_box, warm)
             print("ok")
-        except Exception as e:  # метод недоступний або впав - пропускаємо
+        except Exception as e:
             print(f"пропущено ({e})")
     if not results:
         raise SystemExit("Жоден метод не запустився.")
 
-    # опорна траєкторія: еталон (якщо є) або консенсус методів
     if gt and len(gt) >= len(proc_seq):
         ref, ref_name = gt[:len(proc_seq)], "ground truth"
     else:
         ref, ref_name = consensus_reference(results), "консенсус методів (медіана)"
     print(f"[i] опорна траєкторія: {ref_name}")
 
-    # 2.4 метрики
     rows, ious_all = {}, {}
     for n, r in results.items():
         rows[n], ious_all[n] = evaluate(r, ref)
@@ -614,7 +548,6 @@ def main():
     summary.to_csv(os.path.join(args.out, "summary.csv"), float_format="%.4f")
     print("\n", summary.round(3).to_string(), "\n")
 
-    # покадрові траєкторії
     for n, r in results.items():
         df = pd.DataFrame(r["boxes"], columns=["x", "y", "w", "h"])
         df["ok"] = r["oks"]
@@ -628,7 +561,6 @@ def main():
     save_plots(args.out, results, summary, ref, ref_name, ious_all)
     save_markdown(args.out, summary, ref_name, len(proc_seq), args)
 
-    # відео з анотаціями
     if not args.no_video:
         for i, (n, r) in enumerate(results.items()):
             col = tuple(int(255 * v) for v in PALETTE(i)[:3][::-1])
